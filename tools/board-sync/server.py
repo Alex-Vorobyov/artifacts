@@ -7,7 +7,12 @@
 
 Хранилище: <STATE_DIR>/state.json, снимки каждые 20 ревизий в <STATE_DIR>/history.
 Ключ доступа: systemd LoadCredential (файл /etc/board-sync/key), передаётся
-заголовком X-Board-Key. Без ключа — 401 на всё, кроме /health.
+заголовком X-Board-Key. Без ключа — 401 на всё, кроме /health и /quotes.
+
+Котировки: GET /quotes — прокси к MOEX ISS для артефакта «Пенсия».
+iss.moex.com отдаёт TLS-сертификат Russian Trusted CA (Минцифры), которому
+браузеры не доверяют, поэтому прямой fetch из страницы невозможен — берём
+котировки здесь и отдаём JSON. Кэш 60 с, ключ не требуется (данные публичные).
 
 Состояние:
   {"rev": 12, "updatedAt": 1795269045720,
@@ -16,9 +21,11 @@
 import hmac
 import json
 import os
+import ssl
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STATE_DIR = os.environ.get("STATE_DIR", "/var/lib/board-sync")
@@ -48,6 +55,54 @@ def read_key():
 
 KEY = read_key()
 LOCK = threading.Lock()
+
+# ── котировки MOEX (прокси для артефакта «Пенсия») ──
+QUOTES_URL = (
+    "https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json"
+    "?securities=SBER,LKOH,TATNP,DOMRF,PHOR,NLMK,SIBN,ROSN,CHMF,TRNFP,X5,IRAO,LSNGP,SBMM"
+    "&iss.only=marketdata&marketdata.columns=SECID,LAST,LCURRENTPRICE,UPDATETIME&iss.meta=off"
+)
+QUOTES_TTL_MS = 60 * 1000
+QUOTES_MIN_TICKERS = 10  # 13 бумаг + SBMM; меньше — считаем ответ битым
+_quotes_cache = {"at": 0, "payload": None}
+
+
+def fetch_quotes():
+    # MOEX отдаёт цепочку Russian Trusted CA — системное хранилище её не знает.
+    # Данные публичные, поэтому проверку сертификата отключаем осознанно.
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(QUOTES_URL, headers={"User-Agent": "board-sync-quotes/1"})
+    with urllib.request.urlopen(req, timeout=15, context=ctx) as r:
+        j = json.loads(r.read().decode("utf-8"))
+    md = j.get("marketdata") or {}
+    cols = md.get("columns") or []
+    prices, stamp = {}, ""
+    for row in md.get("data") or []:
+        rec = dict(zip(cols, row))
+        v = rec.get("LAST") or rec.get("LCURRENTPRICE")
+        if isinstance(v, (int, float)) and v > 0:
+            prices[rec["SECID"]] = v
+            stamp = rec.get("UPDATETIME") or stamp
+    if len(prices) < QUOTES_MIN_TICKERS:
+        raise ValueError("moex returned %d tickers" % len(prices))
+    return {"prices": prices, "stamp": stamp, "serverTime": now_ms()}
+
+
+def get_quotes():
+    with LOCK:
+        if _quotes_cache["payload"] and now_ms() - _quotes_cache["at"] < QUOTES_TTL_MS:
+            return _quotes_cache["payload"]
+    try:
+        payload = fetch_quotes()
+    except Exception:
+        with LOCK:
+            return _quotes_cache["payload"]  # протухший кэш лучше, чем 502; None, если совсем нет
+    with LOCK:
+        _quotes_cache["at"] = now_ms()
+        _quotes_cache["payload"] = payload
+    return payload
 
 
 def now_ms():
@@ -162,6 +217,13 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 st = load()
             self.reply(200, {"ok": True, "rev": st["rev"], "marks": len(st["marks"]), "serverTime": now_ms()})
+            return
+        if path.endswith("/quotes"):
+            payload = get_quotes()
+            if payload is None:
+                self.reply(502, {"error": "moex unavailable"})
+            else:
+                self.reply(200, payload)
             return
         if not self.authorized():
             self.reply(401, {"error": "bad key"})

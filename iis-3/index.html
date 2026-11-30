@@ -676,9 +676,8 @@ async function undo(){
   busy=false;render();
 }
 
-/* ---------- котировки MOEX напрямую с iss.moex.com ---------- */
-const MOEX="https://iss.moex.com/iss/engines/stock/markets/shares/boards/TQBR/securities.json?securities="+
-  "SBER,LKOH,TATNP,DOMRF,PHOR,NLMK,SIBN,ROSN,CHMF,TRNFP,X5,IRAO,LSNGP&iss.only=marketdata&marketdata.columns=SECID,LAST,LCURRENTPRICE,UPDATETIME&iss.meta=off";
+/* ---------- котировки MOEX через board-sync (iss.moex.com отдаёт сертификат Минцифры, браузеры его не принимают) ---------- */
+const QUOTES_URL="https://alexvorobyov.com/board-sync/quotes";
 let booted=false;
 function setQ(text,err){qmsg=text||"";qerr=!!err;keepFocus(render);}
 async function initQuotes(){ refreshQuotes(); }
@@ -686,14 +685,15 @@ async function refreshQuotes(manual){
   if(quoting||!state) return;
   quoting=true;setQ("");
   try{
-    const res=await fetch(MOEX,{cache:"no-store"});
+    const res=await fetch(QUOTES_URL,{cache:"no-store"});
     if(!res.ok) throw {code:"net"};
     const j=await res.json();
-    const md=j.marketdata; const px={};
-    md.data.forEach(row=>{const o={};md.columns.forEach((c,k)=>o[c]=row[k]);const v=o.LAST||o.LCURRENTPRICE;if(v>0)px[o.SECID]=v;});
-    const n=Object.keys(px).length; if(!n) throw {code:"empty"};
+    const px=j.prices||{};
+    const n=state.holdings.filter(h=>px[h.t]>0).length; if(!n) throw {code:"empty"};
     const holdings=JSON.parse(JSON.stringify(state.holdings)).map(h=>px[h.t]?{...h,price:px[h.t]}:h);
-    await ref.update({holdings,priceAt:new Date().toISOString()});
+    const upd={holdings,priceAt:new Date().toISOString()};
+    if(state.sbmm&&px.SBMM) upd.sbmm={...state.sbmm,price:px.SBMM};
+    await ref.update(upd);
     draft.prices={};
     quoting=false; setQ(n<13?`Обновлено ${n} из 13 бумаг, у остальных старые цены.`:"");
     if(manual) toast("Цены обновлены",`Котировки Мосбиржи на ${priceStamp()} МСК.`,"ok");
